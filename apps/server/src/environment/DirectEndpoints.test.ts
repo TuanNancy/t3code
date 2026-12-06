@@ -2,6 +2,7 @@ import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
 import { it as effectIt } from "@effect/vitest";
+import * as NodeNet from "node:net";
 import type * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -274,5 +275,61 @@ describe("DirectEndpoints Tailscale Serve", () => {
         expect(yield* Fiber.join(revalidating)).toEqual([bound]);
         expect(yield* service.resolveAvailable()).toEqual([bound]);
       }),
+  );
+});
+
+describe("probeCloudMetadataEndpoint", () => {
+  const listen = (server: NodeNet.Server) =>
+    Effect.promise(
+      () =>
+        new Promise<number>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address();
+            if (address === null || typeof address === "string") reject(new Error("no port"));
+            else resolve(address.port);
+          });
+        }),
+    );
+  const withServer = (server: NodeNet.Server) =>
+    Effect.acquireRelease(listen(server).pipe(Effect.map((port) => ({ port }))), () =>
+      Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))).pipe(
+        Effect.orDie,
+      ),
+    );
+  const probe = (port: number) =>
+    DirectEndpoints.probeCloudMetadataEndpoint({ host: "127.0.0.1", port, timeoutMs: 100 });
+
+  effectIt.effect(
+    "does not treat an open port without an HTTP response as a metadata service",
+    () =>
+      Effect.gen(function* () {
+        const { port } = yield* withServer(
+          NodeNet.createServer((socket) => socket.on("data", () => {})),
+        );
+        expect(yield* probe(port)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  effectIt.effect("recognizes an HTTP metadata response", () =>
+    Effect.gen(function* () {
+      const { port } = yield* withServer(
+        NodeNet.createServer((socket) =>
+          socket.once("data", () => socket.end("HTTP/1.0 401 Unauthorized\r\n\r\n")),
+        ),
+      );
+      expect(yield* probe(port)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  effectIt.effect("does not treat a non-HTTP banner as a metadata service", () =>
+    Effect.gen(function* () {
+      const { port } = yield* withServer(
+        NodeNet.createServer((socket) =>
+          socket.once("data", () => socket.end("SSH-2.0-OpenSSH_9.8\r\n")),
+        ),
+      );
+      expect(yield* probe(port)).toBe(false);
+    }).pipe(Effect.scoped),
   );
 });

@@ -143,30 +143,46 @@ const readIsolatedLinuxBridges = Effect.fn("DirectEndpoints.readIsolatedLinuxBri
 });
 
 /**
- * AWS, GCP, Azure, DigitalOcean, Hetzner, Linode, Vultr, and Oracle all serve
- * instance metadata at this address. A plain TCP connect skips HTTP proxies,
- * which would otherwise answer for a machine that is not in a cloud.
+ * AWS, GCP, Azure, DigitalOcean, Hetzner, Linode, Vultr, and Oracle all serve metadata here.
+ * An open port is not enough: a Tailscale or VPN tunnel can accept the connection without a
+ * metadata service, so require an HTTP response before treating the host as a cloud VM.
  */
 const CLOUD_METADATA_ADDRESS = "169.254.169.254";
 const CLOUD_METADATA_TIMEOUT_MS = 300;
 
-const probeCloudMetadata = Effect.callback<boolean>((resume) => {
-  const socket = NodeNet.connect({
-    host: CLOUD_METADATA_ADDRESS,
-    port: 80,
-    timeout: CLOUD_METADATA_TIMEOUT_MS,
+export const probeCloudMetadataEndpoint = (input: {
+  readonly host: string;
+  readonly port: number;
+  readonly timeoutMs: number;
+}): Effect.Effect<boolean> =>
+  Effect.callback<boolean>((resume) => {
+    const socket = NodeNet.connect({
+      host: input.host,
+      port: input.port,
+      timeout: input.timeoutMs,
+    });
+    let settled = false;
+    const settle = (found: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resume(Effect.succeed(found));
+    };
+    socket.once("connect", () => {
+      socket.write(`GET / HTTP/1.0\r\nHost: ${input.host}\r\n\r\n`);
+    });
+    socket.once("data", (chunk) => settle(/^HTTP\/1\.[01] \d{3}/.test(chunk.toString("latin1"))));
+    socket.once("end", () => settle(false));
+    socket.once("close", () => settle(false));
+    socket.once("timeout", () => settle(false));
+    socket.once("error", () => settle(false));
+    return Effect.sync(() => socket.destroy());
   });
-  let settled = false;
-  const settle = (found: boolean) => {
-    if (settled) return;
-    settled = true;
-    socket.destroy();
-    resume(Effect.succeed(found));
-  };
-  socket.once("connect", () => settle(true));
-  socket.once("timeout", () => settle(false));
-  socket.once("error", () => settle(false));
-  return Effect.sync(() => socket.destroy());
+
+const probeCloudMetadata = probeCloudMetadataEndpoint({
+  host: CLOUD_METADATA_ADDRESS,
+  port: 80,
+  timeoutMs: CLOUD_METADATA_TIMEOUT_MS,
 });
 
 /** @public */
